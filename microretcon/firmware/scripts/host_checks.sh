@@ -5,11 +5,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 echo "== seam compile-check (host g++, -Werror) =="
+cd esp32
 g++ -std=c++20 -Wall -Wextra -Werror \
-    -I components/micro_pal/esp32/espnow \
-    -I components/micro_pal/esp32/sx1262 \
+    -I components/espnow \
+    -I components/sx1262 \
     -I components/micro_usb \
-    tests/host/test_seams.cpp -o /tmp/micro_test_seams
+    ../tests/host/test_seams.cpp -o /tmp/micro_test_seams
+cd ..
 /tmp/micro_test_seams
 echo "seams OK"
 

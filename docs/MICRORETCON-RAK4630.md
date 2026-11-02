@@ -42,13 +42,13 @@ paired host rides through.
 
 ## Why minimal() fits (measured, not hoped)
 
-crns profiles (from the test suite's own printout, crns @ 2.2.0):
+crns profiles (from the test suite's own printout, crns @ 2.3.0):
 
 | profile | `sizeof(Node)` | fits 256 KB? |
 |---|---|---|
-| `minimal()` | **20,328 B** | easily |
-| `node()` | 269,056 B | marginal-to-no (stacks+heap don't fit) |
-| `router()` | 481,432 B | no |
+| `minimal()` | **20,368 B** | easily |
+| `node()` | 278,056 B | marginal-to-no (stacks+heap don't fit) |
+| `router()` | 500,040 B | no |
 
 `minimal()` gives: 1 interface, 16 path entries, 2 links, 4 pending
 sends, no resources, no bz2. For a transport-only node whose job is

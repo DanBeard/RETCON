@@ -22,7 +22,8 @@ import time
 
 VENV = os.environ.get(
     "BLE_TEST_RNS_SITE_PACKAGES",
-    "/home/beard/RETCON/crns/tests/vectors/.venv/lib/python3.14/site-packages")
+    os.path.join(os.path.expanduser("~/crns"),
+                 "tests/vectors/.venv/lib/python3.14/site-packages"))
 sys.path.insert(0, VENV)
 
 import pytest

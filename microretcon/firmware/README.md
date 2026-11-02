@@ -10,12 +10,22 @@ Wio-SX1262 kit — *not* the T-Deck Plus (that board lives in its own
 self-contained repo). The design docs' board table is updated; the
 brainstorm's T-Deck mentions are historical.
 
+Hardware targets:
+
+- **RAK4631** — `../rak/` (nRF52840 transport, R1/R2 bring-up)
+- **LilyGo T3-S3** — `../t3s3/` (RNode-compatible transport node, crns air
+  framer + KISS responder over USB CDC; hardware-verified 2026-11-02 —
+  a python-RNS RNodeInterface on the cable powers it up and transmits)
+
 ## Build
 
 ```
 idf.py set-target esp32s3
 idf.py build
 ```
+
+(The board build above; the T3-S3 transport node builds with plain
+`pio run` in its own dir — see `../t3s3/README.md`.)
 
 ESP-IDF 5.3.2 (the version rWatch pins — same toolchain, one install
 serves both). No menuconfig required: everything lives in

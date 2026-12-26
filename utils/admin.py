@@ -18,6 +18,8 @@ import os
 import sys
 import asyncio
 import time
+import threading
+import json
 import subprocess
 import msgpack
 
@@ -38,6 +40,10 @@ from crns import (
     AnnounceHandler,
     Identity,
     Destination,
+    STAMP_STATE_NONE,
+    STAMP_STATE_MINTING,
+    STAMP_STATE_INSTALLED,
+    STAMP_STATE_FAILED,
 )
 
 from rns_config_gen import get_recton_config
@@ -214,6 +220,10 @@ class LXMFAdminConsole:
         self._response_queue = []
         self._announced_peers = {}
         self._identity_path = os.path.expanduser("~/retcon/storage/identity")
+        self._stamp_path = os.path.expanduser("~/retcon/storage/destination_stamp")
+        # Human-readable stamp status for the `status` command; kept current
+        # by the provisioning paths below.
+        self._stamp_status = "provisioning…"
 
         os.makedirs(os.path.dirname(self._identity_path), exist_ok=True)
 
@@ -227,6 +237,125 @@ class LXMFAdminConsole:
         self.r.register_announce_handler(self)
         # the loop thread must be running before any traffic flows
         self.r.start()
+        # §164: restore or mint the destination stamp — mint-once-per-identity.
+        # Restore is instant; a first-boot mint runs in the background with
+        # progress on the console so it never looks like a hang.
+        self._provision_stamp()
+
+    # -- §164: destination-stamp provisioning -----------------------------
+
+    def _provision_stamp(self):
+        """Mint once, restore forever (crns ABI 2.6.0 persistence seam).
+
+        A destination stamp is a static proof-of-work artifact: no expiry,
+        no rotation, valid forever for this destination hash. So on boot we
+        either restore the persisted artifact (verified inside the library
+        against the destination's public material — a file that outlived an
+        identity change is rejected and we fall back to minting), or we let
+        the boot mint run and persist the result for every later boot.
+        """
+        if os.path.exists(self._stamp_path):
+            try:
+                with open(self._stamp_path, "r", encoding="utf-8") as fin:
+                    rec = json.load(fin)
+                stamp = bytes.fromhex(rec["stamp"])
+                value_fp = int(rec["value_fp"])
+                if bytes.fromhex(rec["dest"]) != self.dest.hash:
+                    raise ValueError("file is for a different destination (identity changed?)")
+                self.r.install_destination_stamp(self.dest, stamp, value_fp)
+                self._stamp_status = (
+                    f"stamp: installed (restored from storage; "
+                    f"minted {rec.get('minted_at', 'unknown date')})"
+                )
+                print(f"[retcon] destination stamp restored from {self._stamp_path} —", flush=True)
+                print("[retcon] announces carry the stamp ext immediately, no mint needed.", flush=True)
+                return
+            except Exception as e:
+                print(f"[retcon] persisted stamp unusable ({e}); falling back to minting.", flush=True)
+
+        # No artifact: the boot mint is armed by [stamps] stamp_destinations
+        # and already running on the host loop. Tell the operator what is
+        # happening — a first boot spends real seconds here and must not
+        # look like a hang — then persist the result once it lands.
+        print("[retcon] " + "-" * 68, flush=True)
+        print("[retcon]  FIRST BOOT for this identity: minting the destination", flush=True)
+        print("[retcon]  stamp — a one-time proof-of-work (the [stamps]", flush=True)
+        print("[retcon]  destination_value cost, 25.0 bits by default). Expect", flush=True)
+        print("[retcon]  roughly 1–3 minutes on this hardware.", flush=True)
+        print("[retcon]  The console is already UP: LXMF commands work now.", flush=True)
+        print("[retcon]  Only this node's announces stay invisible to enforcing", flush=True)
+        print("[retcon]  RNS 1.6.2 peers until the mint lands. The result is", flush=True)
+        print("[retcon]  persisted and every later boot restores it instantly.", flush=True)
+        print("[retcon] " + "-" * 68, flush=True)
+        self._stamp_status = "stamp: minting (first boot — see console)"
+        t = threading.Thread(target=self._await_mint, daemon=True, name="stamp-mint")
+        t.start()
+
+    def _await_mint(self):
+        """Background: wait out the boot mint, persist the artifact.
+
+        Prints a heartbeat every 30 s so a slow mint reads as progress, not
+        as a hang. Runs forever only if the config disabled destination
+        stamping — detected via the state staying NONE, announced once, and
+        the thread exits (announces then fly unstamped by config choice).
+        """
+        started = time.monotonic()
+        last_heartbeat = started
+        none_seen = 0.0
+        while True:
+            try:
+                state = self.r.destination_stamp_state(self.dest)
+            except Exception as e:
+                print(f"[retcon] stamp state query failed ({e}); giving up on persistence", flush=True)
+                self._stamp_status = "stamp: unknown (state query failed)"
+                return
+            if state == STAMP_STATE_INSTALLED:
+                stamp, value_fp = self.r.get_destination_stamp(self.dest)
+                rec = {
+                    "dest": self.dest.hash.hex(),
+                    "stamp": stamp.hex(),
+                    "value_fp": value_fp,
+                    "minted_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                    "note": "static PoW artifact for this destination hash; "
+                            "verified on restore by libcrns against the public "
+                            "material (crns ABI 2.6.0). Delete the identity file "
+                            "=> new dest => delete this file too (it will be "
+                            "rejected and re-minted automatically either way).",
+                }
+                os.makedirs(os.path.dirname(self._stamp_path), exist_ok=True)
+                tmp = self._stamp_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fout:
+                    json.dump(rec, fout, indent=2)
+                os.replace(tmp, self._stamp_path)
+                took = int(time.monotonic() - started)
+                self._stamp_status = f"stamp: installed (minted now in {took}s, persisted)"
+                print(f"[retcon] destination stamp minted in {took}s and persisted to "
+                      f"{self._stamp_path}.", flush=True)
+                print("[retcon] announces now carry the stamp ext — visible to "
+                      "enforcing RNS 1.6.2 peers.", flush=True)
+                return
+            if state == STAMP_STATE_FAILED:
+                self._stamp_status = "stamp: mint FAILED (announces fly unstamped; reboot retries)"
+                print("[retcon] destination stamp mint FAILED (deadline hit). Announces "
+                      "fly unstamped — the 1.6.0 posture. A reboot retries the mint.", flush=True)
+                return
+            if state == STAMP_STATE_NONE:
+                # Minting not armed (stamp_destinations off in config, or the
+                # destination slipped past the mint-table cap). Announce it
+                # once and stop watching; nothing will change on its own.
+                if none_seen == 0.0:
+                    none_seen = time.monotonic()
+                elif time.monotonic() - none_seen > 5.0:
+                    self._stamp_status = ("stamp: none (destination stamping not active "
+                                          "— [stamps] stamp_destinations)")
+                    print("[retcon] destination stamping is not active for this node "
+                          "([stamps] stamp_destinations); announces fly unstamped.", flush=True)
+                    return
+            elif time.monotonic() - last_heartbeat > 30.0:
+                elapsed = int(time.monotonic() - started)
+                print(f"[retcon] still minting the destination stamp — {elapsed}s so far…", flush=True)
+                last_heartbeat = time.monotonic()
+            time.sleep(1.0)
 
     # -- announce feed ---------------------------------------------------
 
@@ -285,6 +414,7 @@ class LXMFAdminConsole:
                 ident_hash = "?"
             result += f"node identity: {ident_hash}\n"
             result += f"destinations: {len(self.r._registered)}\n"
+            result += f"{self._stamp_status}\n"
             result += f"heard announces: {len(self._announced_peers)}\n"
             result += "rnsh is not available on the crns transport; use this console"
             return result

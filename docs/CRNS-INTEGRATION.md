@@ -79,7 +79,8 @@ nodes enforced nothing and announced unstamped, so a stock RNS 1.6.2 peer
 The branch (off the `v0.1.0` tag, pushed to the crns origin) is the hosted
 twin of crnsd's boot application, host-glue only:
 
-- three APPENDED C entry points (C ABI 2.4.0 → **2.5.0**):
+- three APPENDED C entry points (C ABI 2.4.0 → **2.5.0**, then → **2.6.0**
+  with the §164 persistence seam below):
   `crns_node_set_stamp_enforcement` / `_set_stamp_bars` /
   `_set_destination_stamps` — receive gates, node default bars, and
   boot-time destination-stamp minting for every registered destination,
@@ -107,9 +108,19 @@ posture, all config-driven:
   23.5/15.8/12.5 bars, `stamp_destinations = true` minting at 25.0 — the
   same values the crns host defaults to, written out so the fleet posture
   is visible and per-interface bars can be tuned.
-- **the admin console's own announces are stamped**: the boot mint rides
-  the host loop (~13 s-class at 25.0 on a workstation, longer on a Pi);
-  announces before the mint installs fly unstamped — the upstream posture.
+- **the admin console's own announces are stamped — minted ONCE per
+  identity** (§164): a destination stamp is a static proof-of-work
+  artifact (no expiry, no rotation), so the first boot mints it (a real
+  computation — the console prints a first-boot banner + a 30 s heartbeat
+  so it never reads as a hang), persists it to
+  `~/retcon/storage/destination_stamp`, and every later boot restores it
+  instantly through `crns.install_destination_stamp` (verified inside the
+  library against the destination's public material — a file that
+  outlived an identity change, or a corrupted file, is rejected and the
+  mint falls back). The binding grew
+  `destination_stamp_state` / `get_destination_stamp` /
+  `install_destination_stamp` (ABI 2.6.0) for exactly this; `status`
+  reports the stamp line.
 - **meshchat on rns 1.6.2** sees the console (stamped announce) and the
   console sees meshchat (rns 1.6.2 stamps its own destinations by default,
   `STAMP_DESTINATIONS = True`).
@@ -158,7 +169,7 @@ cost, a transitional mechanism: `[display_name, ceil(stamp_cost),
 2. `cmake -DCRNS_BUILD_SHARED=ON -DCRNS_WITH_BEARSSL=ON` → `libcrns.so`
 3. vendor `libcrns.so*` to `crns_lib/` and the pure-python
    `python/crns` package to `python_packages/crns`
-4. sanity-import: `import crns; crns.abi_version()` — expect 2.5.0
+4. sanity-import: `import crns; crns.abi_version()` — expect 2.6.0
    (W-series: store seam, browser profile; §102 auto-prove on
    register_destination — `prove_all` kwarg is gone, prove is the
    default with `set_proof_strategy` to override)

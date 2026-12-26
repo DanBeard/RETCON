@@ -51,7 +51,14 @@ which world it's in on the status page.
     {"name":"espnow0","type":"EspNowInterface","online":true,"mtu":1450}
   ],
   "uptime_s": 1234,
-  "storage": {"inbox_used": 4096, "inbox_cap": 262144}
+  "storage": {"inbox_used": 4096, "inbox_cap": 262144},
+  "stamp": {"state": "installed", "origin": "restored"}   // §164: the
+                                        // destination stamp — "minting" while
+                                        // a first-boot proof-of-work runs
+                                        // (then "installed"), "none" when
+                                        // stamping is off, "failed" if the
+                                        // mint deadline hit. origin:
+                                        // "restored" | "minted" | null.
 }
 
 // Peer (an entry of /api/peers)
@@ -250,6 +257,18 @@ mock of the mesh, only of the USB boundary. Consequences:
 - The mock doubles as the Pi-side test harness: point the SPA at a Pi
   running the mock and you have the console UI on the Pi too — one UI for
   both devices, which is the "same RETCON, different box" promise.
+- Standalone runs are zero-setup: when the rns config dir has no `config`
+  file the mock writes a demo UDP pair (loopback, `[stamps]` at the quick
+  4.0 demo cost) and forks a **real second hosted node** — the "Operator
+  Laptop" peer — that announces (1.3.2 peer_data), replies to every
+  message, and exits with the parent. Cross-process links + delivery on
+  the crns 2.6.0 stack are exercised end-to-end, replacing the pre-2.6.0
+  same-node-second-destination workaround. Against a real mesh (a config
+  you supply), the built-in peer is off (`MICRO_PEER` overrides).
+- The §164 destination stamp is persisted under the storage dir
+  (`destination_stamp`) exactly like `utils/admin.py` does: restored
+  instantly on boot, minted once per identity with a FIRST BOOT banner
+  + heartbeat, `/api/status` reports the state.
 
 `GET /api/status` on the mock adds `"mock": true` so the UI can badge it.
 

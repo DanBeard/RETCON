@@ -8,21 +8,33 @@ what the ESP32 serves from its FAT region, so the contract is proven before
 any firmware exists. `GET /api/status` carries "mock": true so the UI can
 badge it.
 
-Run from the repo root (same env discipline as utils/admin.py):
+Zero-setup run (auto-writes a demo rns config — a UDP pair on loopback with
+the quick 4.0 demo stamp costs — and forks a REAL second hosted node, the
+"Operator Laptop" peer, so cross-process links and message round-trips are
+exercised with no external setup):
 
-    CRNS_LIBRARY=./crns_lib/libcrns.so.2.1.0 \\
-    PYTHONPATH=./python_packages \\
-    python microretcon/ui/mock_server.py [node_name]
+    MICRO_STORAGE=/tmp/micro-storage python microretcon/ui/mock_server.py [node_name]
 
-Storage (identity / inbox / peers / config) lives under microretcon/storage/
-by default, overridable with MICRO_* env vars — these are the stand-ins for
-the device's NVS + FAT regions.
+Against a real mesh instead: point MICRO_RETICULUM_CONFIG at a config dir
+that already has a `config` file (e.g. ~/.reticulum on a Pi) and the mock
+uses it verbatim, no demo config is written, and the built-in peer is
+disabled (MICRO_PEER=auto; force it with MICRO_PEER=on, kill it with off).
+Storage (identity / stamp / inbox / peers / config) lives under
+microretcon/storage/ by default — the stand-ins for the device's NVS + FAT
+regions — overridable with MICRO_* env vars.
+
+The §164 destination stamp is persisted like utils/admin.py does: restored
+instantly on boot, minted once per identity with a FIRST BOOT banner +
+heartbeat when absent (the file is verified by the library against the
+destination's public material — a file that outlived an identity change is
+rejected and the mint runs again).
 """
 import base64
 import hashlib
 import json
 import os
 import sys
+import threading
 import time
 
 import msgpack
@@ -36,9 +48,10 @@ CRNS_LIB_DIR = os.path.join(REPO_ROOT, "crns_lib")
 if CRNS_LIB_DIR not in os.environ.get("CRNS_LIBRARY", ""):
     libs = sorted(os.listdir(CRNS_LIB_DIR)) if os.path.isdir(CRNS_LIB_DIR) else []
     if libs:
-        os.environ["CRNS_LIBRARY"] = os.path.join(CRNS_LIB_DIR, libs[0])
+        # pick the highest ABI staged, not the lowest alphabetical (2.5.0 < 2.6.0)
+        os.environ["CRNS_LIBRARY"] = os.path.join(CRNS_LIB_DIR, libs[-1])
 
-STORAGE = os.environ.get("MICRO_STORAGE", os.path.join(REPO_ROOT, "microretcon", "storage"))
+STORAGE = os.path.abspath(os.environ.get("MICRO_STORAGE", os.path.join(REPO_ROOT, "microretcon", "storage")))
 CONFIG_PATH = os.environ.get(
     "MICRO_CONFIG",
     os.path.join(STORAGE, "device.config"),
@@ -46,6 +59,18 @@ CONFIG_PATH = os.environ.get(
 UI_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "static")
 
 SF_COMPRESSION = 0x00
+
+# -- LXMF 1.3.2 announce app_data (byte-exact with LXMRouter.get_announce_app_data)
+
+
+def pack_display_name_app_data(display_name: str) -> bytes:
+    """peer_data as lxmf 1.3.2 packs it: display_name rides as utf-8 BYTES,
+    stamp_cost None for a delivery destination, the trailing raw stamp_cost
+    (None here). Byte-identical with utils/admin.py's copy."""
+    return msgpack.packb(
+        [display_name.encode("utf-8"), None, [SF_COMPRESSION], None],
+        use_bin_type=True,
+    )
 
 
 def _load(path, default):
@@ -71,31 +96,63 @@ def _file_hash(text: str) -> str:
 INBOX_PATH = os.path.join(STORAGE, "inbox.json")
 PEERS_PATH = os.path.join(STORAGE, "peers.json")
 IDENTITY_PATH = os.path.join(STORAGE, "identity")
+STAMP_PATH = os.path.join(STORAGE, "destination_stamp")  # §164, like utils/admin.py
 INBOX_CAP = int(os.environ.get("MICRO_INBOX_CAP", "200"))
 PER_PAGE = 20
+
+# -- demo topology (used when the mock owns the rns config) ------------------
+
+RNS_DIR = os.path.expanduser(os.environ.get("MICRO_RETICULUM_CONFIG", os.path.join(STORAGE, "rns")))
+UDP_A = int(os.environ.get("MICRO_UDP_A", "42871"))  # the console node's side
+UDP_B = int(os.environ.get("MICRO_UDP_B", "42872"))  # the built-in peer's side
+PEER_MODE = os.environ.get("MICRO_PEER", "auto")  # auto | on | off
+PEER_NAME = "Operator Laptop"
+PEER_IDENTITY_PATH = os.path.join(STORAGE, "peer_identity")
+PEER_STAMP_PATH = os.path.join(STORAGE, "peer_destination_stamp")
+PEER_RNS_DIR = os.path.join(STORAGE, "peer_rns")
+PEER_DEST_PATH = os.path.join(STORAGE, "peer.json")  # debugging record; UI reads announces
 
 NODE_NAME = sys.argv[1] if len(sys.argv) > 1 else "MicroRETCON"
 STARTED = time.time()
 
-PEER_IDENTITY_PATH = os.path.join(STORAGE, "peer_identity")
-PEER_DEST_PATH = os.path.join(STORAGE, "peer.json")
-
 # -- crns host (what the ESP32 main() plays) ---------------------------------
 
-from crns import Reticulum, AnnounceHandler  # noqa: E402  (after env setup)
+from crns import (  # noqa: E402  (after env setup)
+    Reticulum,
+    AnnounceHandler,
+    STAMP_STATE_NONE,
+    STAMP_STATE_MINTING,
+    STAMP_STATE_INSTALLED,
+    STAMP_STATE_FAILED,
+)
 
 ret = None
 dest = None
 _peers = {}
-_sends = {}  # handle hex -> DirectSend (mock-side registry; device polls crns)
+_sends = {}  # handle hex -> DirectSend
+_stamp_origin = None  # "restored" | "minted" | None — set by the provision path
+_peer_pid = None
+
+_STAMP_STATE_NAMES = {
+    STAMP_STATE_NONE: "none",
+    STAMP_STATE_MINTING: "minting",
+    STAMP_STATE_INSTALLED: "installed",
+    STAMP_STATE_FAILED: "failed",
+}
 
 
 def _peer_name_from_app_data(app_data: bytes):
-    """LXMF peer_data: [display_name, stamp_cost, [SF]] — pick the name."""
+    """LXMF peer_data: [display_name, stamp_cost, [SF], raw_cost] — pick the
+    name. lxmf >= 1.3.2 packs display_name as utf-8 BYTES; older stacks and
+    some clients pack a str — read either, 3- or 4-element."""
     try:
         data = msgpack.unpackb(app_data, raw=False)
-        if isinstance(data, list) and data and isinstance(data[0], str):
-            return data[0]
+        if isinstance(data, list) and data:
+            name = data[0]
+            if isinstance(name, bytes):
+                return name.decode("utf-8", errors="replace")
+            if isinstance(name, str):
+                return name
     except Exception:
         pass
     return None
@@ -137,10 +194,6 @@ def _on_inbound(message) -> None:
     _save(INBOX_PATH, inbox)
 
 
-def _announce_app_data() -> bytes:
-    return msgpack.packb([NODE_NAME, None, [SF_COMPRESSION]], use_bin_type=True)
-
-
 class PeerFeed(AnnounceHandler):
     """Feed /api/peers from every accepted announce."""
 
@@ -148,32 +201,268 @@ class PeerFeed(AnnounceHandler):
         _record_peer(announce)
 
 
+# -- §164: destination-stamp provisioning (shared with the forked peer) -----
+
+
+def _restore_persisted_stamp(r, destination, path):
+    """Load a persisted stamp file and install it. The library verifies the
+    artifact against the destination's PUBLIC material — a file that outlived
+    an identity change or a corrupted file is rejected here. Returns
+    (True, minted_at) or (False, reason)."""
+    if not os.path.exists(path):
+        return False, "no persisted stamp"
+    try:
+        with open(path, "r", encoding="utf-8") as fin:
+            rec = json.load(fin)
+        stamp = bytes.fromhex(rec["stamp"])
+        value_fp = int(rec["value_fp"])
+        if bytes.fromhex(rec["dest"]) != destination.hash:
+            raise ValueError("file is for a different destination (identity changed?)")
+        r.install_destination_stamp(destination, stamp, value_fp)
+        return True, rec.get("minted_at", "unknown date")
+    except Exception as e:
+        return False, str(e)
+
+
+def _persist_stamp(r, destination, path):
+    stamp, value_fp = r.get_destination_stamp(destination)
+    rec = {
+        "dest": destination.hash.hex(),
+        "stamp": stamp.hex(),
+        "value_fp": value_fp,
+        "minted_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "note": "static PoW artifact for this destination hash; verified on "
+                "restore by libcrns against the public material (crns ABI "
+                "2.6.0). Delete the identity file => new dest => delete this "
+                "file too (it will be rejected and re-minted either way).",
+    }
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fout:
+        json.dump(rec, fout, indent=2)
+    os.replace(tmp, path)
+
+
+def _await_stamp(r, destination, path, label, heartbeat_s=30.0):
+    """Poll the boot mint until it lands, persist the artifact. Prints a
+    heartbeat so a slow mint reads as progress, not a hang. Returns the
+    final state name."""
+    started = time.monotonic()
+    last_heartbeat = started
+    none_seen = 0.0
+    while True:
+        state = r.destination_stamp_state(destination)
+        if state == STAMP_STATE_INSTALLED:
+            _persist_stamp(r, destination, path)
+            took = int(time.monotonic() - started)
+            print(f"[{label}] destination stamp minted in {took}s and persisted to {path}.", flush=True)
+            return "installed"
+        if state == STAMP_STATE_FAILED:
+            print(f"[{label}] destination stamp mint FAILED (deadline hit). A restart retries.", flush=True)
+            return "failed"
+        if state == STAMP_STATE_NONE:
+            # stamping not armed ([stamps] stamp_destinations off) — say so once
+            if none_seen == 0.0:
+                none_seen = time.monotonic()
+            elif time.monotonic() - none_seen > 5.0:
+                print(f"[{label}] destination stamping is not active ([stamps] "
+                      "stamp_destinations); announces fly unstamped.", flush=True)
+                return "none"
+        elif time.monotonic() - last_heartbeat > heartbeat_s:
+            elapsed = int(time.monotonic() - started)
+            print(f"[{label}] still minting the destination stamp — {elapsed}s so far…", flush=True)
+            last_heartbeat = time.monotonic()
+        time.sleep(1.0)
+
+
+def _provision_stamp() -> None:
+    """Mint once, restore forever (crns ABI 2.6.0 persistence seam)."""
+    global _stamp_origin
+    ok, info = _restore_persisted_stamp(ret, dest, STAMP_PATH)
+    if ok:
+        _stamp_origin = "restored"
+        print(f"[mock] destination stamp restored from {STAMP_PATH} (minted {info}).", flush=True)
+        print("[mock] announces carry the stamp ext immediately, no mint needed.", flush=True)
+        return
+    if info != "no persisted stamp":
+        print(f"[mock] persisted stamp unusable ({info}); falling back to minting.", flush=True)
+
+    # First boot: the boot mint is armed by [stamps] and already running on
+    # the host loop. Tell the operator what is happening — a first boot spends
+    # real seconds here and must not look like a hang — then persist + re-
+    # announce once it lands (the early unstamped announce only carried to
+    # non-enforcing peers).
+    print("[mock] " + "-" * 68, flush=True)
+    print("[mock]  FIRST BOOT for this identity: minting the destination", flush=True)
+    print("[mock]  stamp — a one-time proof-of-work (the [stamps]", flush=True)
+    print("[mock]  destination_value cost; the demo config uses the quick", flush=True)
+    print("[mock]  4.0 bits; a real profile mints at 25.0, ~1–3 min).", flush=True)
+    print("[mock]  The console is already UP: the UI works now. Only this", flush=True)
+    print("[mock]  node's announces stay invisible to enforcing RNS 1.6.2", flush=True)
+    print("[mock]  peers until the mint lands. The result is persisted and", flush=True)
+    print("[mock]  every later boot restores it instantly.", flush=True)
+    print("[mock] " + "-" * 68, flush=True)
+
+    def _mint_thread():
+        global _stamp_origin
+        outcome = _await_stamp(ret, dest, STAMP_PATH, "mock")
+        if outcome == "installed":
+            _stamp_origin = "minted"
+            try:
+                ret.announce(dest, app_data=pack_display_name_app_data(NODE_NAME))
+                print("[mock] re-announced with the stamp ext — visible to "
+                      "enforcing RNS 1.6.2 peers now.", flush=True)
+            except Exception as e:
+                print(f"[mock] post-mint re-announce failed: {e}", flush=True)
+
+    threading.Thread(target=_mint_thread, daemon=True, name="stamp-mint").start()
+
+
+# -- demo config + the built-in cross-process peer ---------------------------
+
+
+def _demo_config(listen_port, forward_port) -> str:
+    return (
+        "# microretcon demo config — auto-written; replace with a real profile "
+        "to join a real mesh (this line is how the mock knows it owns the topology)\n"
+        "[reticulum]\nenable_transport = no\n"
+        "[stamps]\nenforce_stamps = true\ndestination_value = 4.0\n"
+        "destination_cost = 4.0\nlr_cost = 4.0\n"
+        "[logging]\nloglevel = 2\n"
+        "[interfaces]\n  [[demo_udp]]\n    type = UdpInterface\n    enabled = yes\n"
+        f"    listen_ip = 127.0.0.1\n    listen_port = {listen_port}\n"
+        f"    forward_ip = 127.0.0.1\n    forward_port = {forward_port}\n"
+    )
+
+
+def _ensure_demo_config() -> bool:
+    """Zero-setup: when the config dir has no config file, write the demo
+    UDP pair (console <-> built-in peer) at the quick 4.0 stamp cost.
+    Returns True iff we own the demo topology (=> built-in peer defaults on)
+    — the first line's demo signature marks an earlier auto-write as ours,
+    while a config the user put there (a real profile) turns the peer off."""
+    cfg = os.path.join(RNS_DIR, "config")
+    if os.path.exists(cfg):
+        try:
+            with open(cfg) as fin:
+                first_line = fin.readline()
+        except OSError:
+            return False
+        return "microretcon demo config" in first_line
+    os.makedirs(RNS_DIR, exist_ok=True)
+    with open(cfg, "w") as fout:
+        fout.write(_demo_config(UDP_A, UDP_B))
+    print(f"[mock] demo rns config written to {cfg} (UDP pair {UDP_A}<->{UDP_B}).", flush=True)
+    return True
+
+
+def _peer_loop(parent_pid: int) -> None:
+    """The forked child: a REAL second hosted crns node — the "Operator
+    Laptop". Announces with the 1.3.2 peer_data, replies to every inbound
+    message (via the queue + send-from-loop-thread discipline — never a
+    nested submit inside the inbound callback), re-announces every 30 s,
+    and exits when the parent dies.
+
+    This replaces the pre-2.6.0-era workaround where the "peer" was a second
+    destination on the same node: cross-process multi-host delivery was
+    proven stalled then; the crns 2.6.0 stack completes cross-process links
+    (announces, paths, link establishment, LXMF delivery — pinned live
+    during the §164 round), so the mock now exercises the real thing."""
+    label = "peer"
+    cfg = os.path.join(PEER_RNS_DIR, "config")
+    os.makedirs(PEER_RNS_DIR, exist_ok=True)
+    with open(cfg, "w") as fout:
+        fout.write(_demo_config(UDP_B, UDP_A))
+
+    r = Reticulum(PEER_RNS_DIR)
+    peer_dest = r.register_destination("lxmf.delivery", identity_file=PEER_IDENTITY_PATH)
+    _save(PEER_DEST_PATH, {"dest_hash": peer_dest.hash.hex(), "name": PEER_NAME})
+
+    replies = []  # (source_hash, content_bytes) — drained on the loop below
+
+    def on_inbound(message) -> None:
+        try:
+            echo = message.content.decode("utf-8", errors="replace")
+        except Exception:
+            echo = f"({len(message.content)} bytes)"
+        replies.append(
+            (bytes(message.source_hash), f"ack from {PEER_NAME}: received “{echo[:120]}”".encode())
+        )
+
+    r.set_inbound_handler(on_inbound, destination=peer_dest)
+    r.start()
+
+    # §164 for the peer too: restore instantly if we minted before, else
+    # wait out the mint BEFORE announcing so the enforcing console accepts it
+    ok, info = _restore_persisted_stamp(r, peer_dest, PEER_STAMP_PATH)
+    if ok:
+        print(f"[{label}] stamp restored (minted {info}).", flush=True)
+    elif info != "no persisted stamp":
+        print(f"[{label}] persisted stamp unusable ({info}); re-minting.", flush=True)
+    else:
+        _await_stamp(r, peer_dest, PEER_STAMP_PATH, label)
+
+    r.announce(peer_dest, app_data=pack_display_name_app_data(PEER_NAME))
+    print(f"[{label}] up — {PEER_NAME}, dest {peer_dest.hash.hex()}", flush=True)
+    last_announce = time.time()
+    while True:
+        if os.getppid() != parent_pid:  # the mock died; don't linger
+            os._exit(0)
+        queue, replies = replies, []
+        for source_hash, content in queue:
+            if r.has_path(source_hash):
+                try:
+                    r.send(source_hash, content, title=PEER_NAME.encode())
+                except Exception as e:
+                    print(f"[{label}] reply send failed: {e}", flush=True)
+            else:
+                replies.append((source_hash, content))  # retry next pass
+                r.request_path(source_hash)
+        if time.time() - last_announce > 30.0:
+            r.announce(peer_dest, app_data=pack_display_name_app_data(PEER_NAME))
+            last_announce = time.time()
+        time.sleep(1.0)
+
+
 def start_device() -> None:
-    """Bring crns up. The mock's "peer" is a SECOND DESTINATION on the same
-    node (different aspect hash), not a second host: crns cross-process
-    multi-host delivery was found stalling during this round (announce/paths
-    flow across the UDP pair, link establishment doesn't complete — filed
-    for the crns session). What this proves is the API contract; the
-    peer-as-second-host shape lands with the crns fix.
-    """
-    global ret, dest, peer_dest
+    """Bring crns up + (in demo topology) fork the real Operator Laptop peer."""
+    global ret, dest, _peer_pid
     os.makedirs(STORAGE, exist_ok=True)
-    ret = Reticulum(os.environ.get("MICRO_RETICULUM_CONFIG", "~/.reticulum"))
+    demo_owned = _ensure_demo_config()
+    ret = Reticulum(RNS_DIR)
     dest = ret.register_destination("lxmf.delivery", identity_file=IDENTITY_PATH)
     ret.set_inbound_handler(_on_inbound, destination=dest)
     ret.register_announce_handler(PeerFeed())
-    ret.announce(dest, app_data=_announce_app_data())
-
-    # the "operator" side: same node, second destination — a real crns
-    # destination hash and real delivery machinery on both legs
-    # same node identity, different aspect -> a different destination hash
-    # (one identity per node — the C ABI refuses a load after register)
-    peer_dest = ret.register_destination("micro.peer")
-    _save(PEER_DEST_PATH, {"dest_hash": peer_dest.hash.hex(), "name": "Operator Laptop"})
-    ret.announce(peer_dest, app_data=msgpack.packb(["Operator Laptop", None, [0]], use_bin_type=True))
     ret.start()
+    # the early announce carries to non-enforcing peers immediately; the
+    # post-mint re-announce (below) carries the stamp to enforcing ones
+    ret.announce(dest, app_data=pack_display_name_app_data(NODE_NAME))
+    _provision_stamp()
+
+    want_peer = {
+        "on": True,
+        "off": False,
+    }.get(PEER_MODE, demo_owned)
+    if want_peer:
+        pid = os.fork()
+        if pid == 0:
+            # child: never runs flask; the inherited parent host + its fds
+            # are never touched (its own Reticulum + sockets are fresh)
+            try:
+                _peer_loop(os.getppid())
+            except BaseException:
+                import traceback
+
+                traceback.print_exc()
+            finally:
+                os._exit(0)
+        _peer_pid = pid
+        print(f"[mock] built-in peer forked (pid {pid}) — a real second hosted "
+              "node over the demo UDP pair.", flush=True)
+    else:
+        print("[mock] built-in peer disabled (MICRO_PEER); peers come from the "
+              "mesh this config reaches.", flush=True)
     print(f"[mock] device dest = {dest.hash.hex()}", flush=True)
-    print(f"[mock] peer   dest = {peer_dest.hash.hex()}", flush=True)
 
 
 # -- the API (docs/MICRORETCON-HTTP-API.md §2) --------------------------------
@@ -195,6 +484,14 @@ def _config_text() -> str:
         return ""
 
 
+def _stamp_payload() -> dict:
+    try:
+        state = _STAMP_STATE_NAMES.get(ret.destination_stamp_state(dest), "unknown")
+    except Exception:
+        state = "unknown"
+    return {"state": state, "origin": _stamp_origin}
+
+
 def _status() -> dict:
     inbox = _load(INBOX_PATH, {"messages": []})
     return {
@@ -203,13 +500,14 @@ def _status() -> dict:
         "identity_location": "device",
         "mode": os.environ.get("MICRO_MODE", "client"),
         "transport_enabled": False,
-        "firmware": "mock-0.1.0",
+        "firmware": "mock-0.2.0",
         "config_hash": _file_hash(_config_text()),
         "interfaces": [
             {"name": "espnow0", "type": "EspNowInterface", "online": True, "mtu": 1450},
         ],
         "uptime_s": int(time.time() - STARTED),
         "storage": {"inbox_messages": len(inbox.get("messages", [])), "inbox_cap": INBOX_CAP},
+        "stamp": _stamp_payload(),  # §164: "minting" on a first boot, then "installed"
         "mock": True,
     }
 
@@ -217,20 +515,6 @@ def _status() -> dict:
 def _peers_payload() -> dict:
     now = time.time()
     peers = []
-    # the mock's own second destination ("Operator Laptop") — a local peer
-    peer_info = _load(PEER_DEST_PATH, None)
-    if peer_info:
-        peers.append(
-            {
-                "dest_hash": peer_info["dest_hash"],
-                "name": peer_info.get("name"),
-                "last_heard": now,
-                "age_s": 0,
-                "hops": 0,
-                "has_path": True,
-                "iface": "loopback",
-            }
-        )
     for dest_hex, info in _peers.items():
         peers.append(
             {
@@ -245,12 +529,6 @@ def _peers_payload() -> dict:
         )
     peers.sort(key=lambda p: -p["last_heard"])
     return {"peers": peers}
-
-
-def _error(code: str, message: str, http: int):
-    resp = jsonify({"status": "error", "error": {"code": code, "message": message}})
-    resp.status_code = http
-    return resp
 
 
 @app.route("/")
@@ -306,15 +584,14 @@ def api_send():
         return _error("bad_dest", "dest must be hex (32 hex chars / 16 bytes)", 400)
     if len(dest_bytes) != 16:
         return _error("bad_dest", "dest must be 16 bytes (32 hex chars)", 400)
-    # local destinations (the mock's second aspect) deliver on the spot —
-    # a node has no path entry to itself
-    local_dests = ret._registered.values()
+    if dest_bytes in set(ret._registered.values()):
+        # a node has no path to itself — this is the device's own destination
+        return _error("bad_dest", "destination is this device's own — pick a peer", 400)
     try:
-        no_path = dest_bytes not in local_dests and not ret.has_path(dest_bytes)
+        no_path = not ret.has_path(dest_bytes)
     except CallFailed as exc:
-        # the binding's _as_hash refuses any non-16-byte hash (tightened in
-        # crns beyond the vendored ABI the mock was written against) — the
-        # API contract says bad dest is a 400, not a 500
+        # the binding's _as_hash refuses any non-16-byte hash — the API
+        # contract says bad dest is a 400, not a 500
         return _error("bad_dest", f"dest rejected: {exc}", 400)
     if no_path:
         ret.request_path(dest_bytes)
@@ -327,10 +604,8 @@ def api_send():
     else:
         content = post.get("content", "").encode()
     title = str(post.get("title", ""))[:64]
-    # Packed-bound check, same as send_direct does client-side — BOTH paths
-    # (loopback and link) enforce the same message ceiling.
-    import hashlib, uuid
-
+    # Packed-bound check, same as send_direct does client-side — every path
+    # enforces the same message ceiling.
     packed_len = len(title.encode()) + len(content)
     if packed_len > ret._PACKED_MAX:
         return _error(
@@ -339,16 +614,6 @@ def api_send():
             "packed-message bound",
             413,
         )
-
-    # Local destinations (the mock's second aspect) deliver on the spot —
-    # a node has no path entry to itself, so simulate the link by packing
-    # through crns (real bytes) and dispatching straight to the inbox.
-    import hashlib, uuid
-
-    if dest_bytes in {v for v in ret._registered.values()}:
-        handle = hashlib.sha256(dest_bytes + content + title.encode() + str(time.time()).encode()).hexdigest()
-        _sends[handle] = _LocalSend(ret, dest_bytes, content, title.encode())
-        return jsonify({"handle": handle, "status": "queued"}), 201
     try:
         send = ret.send_direct(dest_bytes, content=content, title=title.encode())
     except Exception as exc:
@@ -359,56 +624,11 @@ def api_send():
     return jsonify({"handle": handle, "status": "queued"}), 201
 
 
-class _LocalSend:
-    """Loopback send handle: packs via crns_lxmf_pack_into (real bytes),
-    delivers into the node's own inbox after a tick."""
-
-    def __init__(self, node, dest_bytes, content, title):
-        self.message_id = bytearray(hashlib.sha256(dest_bytes + content + str(time.time()).encode()).digest())
-        self._node = node
-        self._dest = dest_bytes
-        self._content = content
-        self._title = title
-        self.done = False
-        self._status = "queued"
-
-    @property
-    def status(self):
-        return self._status
-
-    def conclude(self):
-        if self.done:
-            return self._status
-        self.done = True
-        self._status = "delivered"
-        # deliver into the inbox (mock: the "receiver" is this same node;
-        # the wire bytes a real link would carry are simulated by the
-        # title/content pair, which is what the inbox stores)
-        inbox = _load(INBOX_PATH, {"messages": []})
-        inbox.setdefault("messages", []).insert(
-            0,
-            {
-                "message_hash": self.message_id.hex(),
-                "source_hash": self._node.identity_hash().hex(),
-                "timestamp": time.time(),
-                "title": self._title.decode(errors="replace"),
-                "content_len": len(self._content),
-                "content": self._content.decode(errors="replace"),
-                "encoding": "utf-8",
-                "delivery": "direct_resource",
-            },
-        )
-        _save(INBOX_PATH, inbox)
-        return self._status
-
-
 @app.route("/api/send/<handle>")
 def api_send_status(handle):
     send = _sends.get(handle)
     if send is None:
         return _error("not_found", "no such send handle", 404)
-    if hasattr(send, "conclude"):  # _LocalSend loopback
-        send.conclude()
     if not send.done:
         return jsonify({"handle": handle, "status": "queued"})
     return jsonify({"handle": handle, "status": send.status})
@@ -453,7 +673,7 @@ def api_request_path(dest_hex):
 
 @app.route("/api/announce", methods=["POST"])
 def api_announce():
-    ret.announce(dest, app_data=_announce_app_data())
+    ret.announce(dest, app_data=pack_display_name_app_data(NODE_NAME))
     return jsonify({"announced": True})
 
 
@@ -478,8 +698,6 @@ def api_reboot():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1:
-        NODE_NAME = sys.argv[1]
     start_device()
     PORT = int(os.environ.get("MICRO_PORT", "8099"))
     BIND_HOST = os.environ.get("MICRO_BIND", "0.0.0.0")

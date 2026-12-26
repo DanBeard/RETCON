@@ -79,6 +79,17 @@ async function refreshStatus() {
       .map((i) => `${i.name} (${i.online ? "up" : "down"})`)
       .join(", ");
     $("storage").textContent = `${s.storage.inbox_messages} msgs (cap ${s.storage.inbox_cap})`;
+    if (s.stamp) {
+      const st = s.stamp;
+      $("stamp").textContent =
+        st.state === "installed"
+          ? `installed (${st.origin ?? "minted"}) — announces carry the stamp`
+          : st.state === "minting"
+            ? "minting — first-boot proof-of-work, peers see this node once it lands"
+            : st.state === "failed"
+              ? "mint failed — announces fly unstamped, a reboot retries"
+              : st.state;
+    }
     $("uptime").textContent = `up ${fmtAge(Math.floor(Date.now() / 1000) - s.uptime_s)} ago start`;
     $("about-firmware").textContent = s.firmware;
     $("sb-mock").textContent = s.mock ? "MOCK — real mesh, simulated USB" : "";

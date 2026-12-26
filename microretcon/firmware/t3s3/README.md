@@ -1,0 +1,115 @@
+# MicroRETCON — LilyGo T3-S3 firmware
+
+Two firmware postures for the T3-S3 (ESP32-S3 + SX1262, 4 MB flash variant),
+built from one PlatformIO project:
+
+| env | posture | state |
+|---|---|---|
+| `t3s3_dev` | **the microRETCON image** — a real crns node runs *in* the ESP32 (vendored crns core + bearssl PAL, no-heap/no-STL); USB-CDC is an RNS interface (simplified HDLC, byte-exact vs python `SerialInterface.py`); SX1262 is the second interface via the crns RNode air framer over RadioLib | hardware-verified 2026-11-04 (link RTT ~0.11 s + echo round-trip with python RNS 1.5.7 on the pi5) |
+| `t3s3_rnode` | RNode-compatible transport node — the board is a KISS-protocol RNode and the RNS stack lives on the USB host | hardware-verified 2026-11-02 ("configured and powered up", announce TX txb=167, state=1) |
+
+## Board facts (verified, no invented pins)
+
+Authority: meshtastic `variants/esp32s3/tlora_t3s3_v1/variant.h` AND LilyGO
+`LilyGo-LoRa-Series` utilities.h — they agree; this firmware follows them.
+
+| thing | value |
+|---|---|
+| SoC | ESP32-S3 rev 2, 4 MB flash, PSRAM (efuse MAC on our unit: `C4:EE:5A:DA:B7:34`) |
+| SPI | SCK 5 / MISO 3 / MOSI 6 / CS 7 |
+| SX1262 control | RST 8, DIO1 33, BUSY 34 |
+| RF switch / TCXO | DIO2 as RF switch; DIO3 TCXO @ 1.8 V |
+| LED | 37 (`rgbLedWrite`; blue = booting, green = ready, amber = traffic) |
+| Battery ADC | GPIO 1 |
+
+Radio params default from `retcon_profiles/micro.config` (`[[rnode0]]`,
+US915: 914.875 MHz, BW 125, SF 8, CR 5, 14 dBm). Sync word 0x12 (the RAK
+R2 decision; air interop with stock RNodes on this sync word is untested —
+flagged in `platformio.ini`).
+
+## Layout
+
+- `src/rnode_main.cpp` — the RNode posture (KISS full-command device
+  contract: DETECT / FW_VERSION / PLATFORM / MCU / RADIO_STATE echo-back
+  the way python `validateRadioState()` requires, CMD_DATA over the crns
+  air framer).
+- `src/device_main.cpp` — the microRETCON device image: crns `Node` +
+  `UsbRnsInterface` (HDLC over CDC, python SerialInterface contract) +
+  `SX1262RnsInterface` (crns air-framer packets over RadioLib). Announces
+  every 10 s on both interfaces; echoes single packets and link data.
+- `crns-core/` — committed vendored crns pure-logic headers (KISS codec +
+  RNode air framer + command layer; no-heap/no-STL C++20). Synced from the
+  crns checkout by `vendor.sh`.
+- `vendor.sh` — vendors the build-time libs for `t3s3_dev` into `lib/`
+  (gitignored): full crns core (headers + the cmp msgpack codec + bz2
+  decode compiled units; `_compile_check.cpp` excluded — it is a host
+  no-heap canary) and the pal (vendored BearSSL + ed25519-orlp +
+  `crypto.cpp`). Runs against the crns checkout this repo stages
+  (`CRNS_DIR` overrides, e.g. an independent clone), and records the
+  source commit in `lib/CRNS_VENDORED_FROM`.
+
+## Build + flash
+
+On any host with PlatformIO + network (developed against homelab's
+`pioarduino` platform 55.03.311):
+
+```
+./vendor.sh                  # from a repo root with crns/ staged
+pio run -e t3s3_dev          # (or -e t3s3_rnode)
+```
+
+Flash from whichever USB host the board is plugged into (the board exposes
+one Espressif USB-JTAG/serial port in both postures):
+
+```
+esptool --chip esp32s3 --port /dev/ttyACM0 --baud 460800 \
+        write_flash 0x0 .pio/build/t3s3_dev/firmware.factory.bin
+```
+
+## Testing against the device
+
+The device is a mesh peer over its USB cable (python RNS 1.5.7 tested on
+the Raspberry Pi 5, `/dev/ttyACM0`):
+
+```
+[interfaces]
+  [[t3s3-usb]]
+    type = SerialInterface
+    enabled = yes
+    port = /dev/ttyACM0      # the board
+    speed = 115200
+```
+
+With that config a python-RNS instance discovers the device announce
+(~10 s cadence), can open a link to the device's `microretcon.node`
+destination (RTT ≈ 110 ms over the cable), and receives echo replies for
+packets sent over the link — full bidirectional RNS traffic. Test script
+used for the recorded verification lives in this session's notes
+(`/tmp/t3s3_link_test.py` on the pi5; worth promoting into `../../tests/`).
+
+Over-air traffic (the SX1262 side) is the same RNode air framing stock
+RNodes speak, but a second radio is needed to prove RX end-to-end — the
+single SX1262 cannot hear its own transmit.
+
+## Hardware lessons baked in (both proven the hard way this session)
+
+1. **Never `Serial.flush()` before the host connects.** `USBCDC::flush()`
+   blocks until TX completes, the app boots before the laptop enumerates
+   the port → the board enumerates fine but emits nothing and looks
+   bricked. Buffer output instead.
+2. **RNode device contract = echo every config command back** (command
+   byte + applied value in the payload). A silently-accepted config
+   makes python's `validateRadioState()` fail ("did not radio power up")
+   even though the radio is fine.
+3. **python RNS framing families**: `SerialInterface`/TCP peers speak
+   simplified **HDLC** (0x7E/0x7D); RNode peers speak **KISS** (0xC0/0xDB).
+   Mixing them silently yields "no output" — check which family the peer
+   speaks before debugging the radio.
+
+## Gap to the full M2 image
+
+- identity persistence in NVS (currently deterministic-per-boot from the
+  efuse MAC + entropy)
+- config off the FAT partition (crns `host::load_config` + `[micro]`)
+- ESP-NOW interface (crns `pal/espnow` exists, M2 wiring pending)
+- USB gadget posture (NCM/RNDIS ethernet + captive portal)

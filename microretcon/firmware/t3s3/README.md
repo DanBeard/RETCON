@@ -113,3 +113,27 @@ single SX1262 cannot hear its own transmit.
 - config off the FAT partition (crns `host::load_config` + `[micro]`)
 - ESP-NOW interface (crns `pal/espnow` exists, M2 wiring pending)
 - USB gadget posture (NCM/RNDIS ethernet + captive portal)
+
+## The RNS 1.6.2 stamp era (crns 2.5.0, vendored 2026-12)
+
+The vendored crns core is now the 2.5.0 line (the `retcon/hosted-stamp-posture`
+branch off crns v0.1.0, the RNS 1.6.2 / LXMF 1.3.2 parity release). The
+device firmware change it forced: `Node::ingest_wire` dropped its 4-arg
+transition overload — egress (forwards, proofs, path replies) flows through
+the sink this image already set (`sink_dispatch`), so both pump paths call
+the 3-arg form.
+
+**Stamp posture of this device**: `t3s3_dev` announces UNSTAMPED. The crns
+core defaults enforcement OFF (crnsd and the pi's hosted nodes are the ones
+that flip it ON), so the device keeps working against a RETCON pi host as
+before — but a stock rns 1.6.2 peer (enforcement ON, bar 23.5) will not see
+the device until either side changes posture:
+
+- the pi lowers the bar on the device-facing interface
+  (`[interfaces.<name>] destination_cost`), or
+- the device stamps. The ESP32-S3 has NO SHA peripheral (crns
+  `docs/upstream-162-integration.md` §2.1), so a 25.0-bit on-device mint is
+  a software mint measured in minutes — the open §163-X3 row. The designed
+  answer is §163-X2 **companion stamp offload** (the pi mints for the device
+  over the USB-CDC channel; `host/companion_stamp.hpp` is in the vendored
+core, the device-side wiring is future work).

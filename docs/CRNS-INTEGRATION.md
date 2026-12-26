@@ -42,11 +42,13 @@ rns speaks (`demo_rns_tcp_bidi` proves crns ↔ python rns interop live).
 | meshchat | **python rns + lxmf** (unchanged) | own config dir `~/.meshchat-rns` with a single `TCPClientInterface` → `127.0.0.1:4243`; joins the mesh over the crns host's loopback listener |
 | rnsd / rnstatus / rnsh | replaced | crnsd is built by the installer but not run by RETCON; `status` comes from the binding's path/announce feed inside the admin console; rnsh is not available on crns yet (no probe responder) |
 
-## The crns branch: `retcon/posix-build-fixes`
+## The crns branches
+
+### `retcon/posix-build-fixes` (merged into crns main long ago)
 
 crnsd reads rnsd configs, but RETCON's generated configs use keys that only
 python rns understood. The branch (`ssh://git@192.168.0.2:2222/dbeard/crns.git`,
-branch `retcon/posix-build-fixes`) adds, all in host glue (`host/`), no core
+branch `retcon/posix-build-fixes`) added, all in host glue (`host/`), no core
 changes:
 
 - **`port` key** — python rns maps BackboneInterface's `port` to
@@ -67,14 +69,72 @@ changes:
   `listen_on`, `port` disambiguation, RNode parse/validate);
   `check-forbidden.sh` + pre-commit green.
 
+### `retcon/hosted-stamp-posture` (the currently staged ref)
+
+crns v0.1.0 ("the RNS 1.6.2 / LXMF 1.3.2 parity release") made crnsd
+stamp-and-enforce by default, but the hosted path — `libcrns_host` + the
+python binding, which is RETCON's transport — applied none of it: hosted
+nodes enforced nothing and announced unstamped, so a stock RNS 1.6.2 peer
+(enforcement ON by default) drops every announce a RETCON node sends.
+The branch (off the `v0.1.0` tag, pushed to the crns origin) is the hosted
+twin of crnsd's boot application, host-glue only:
+
+- three APPENDED C entry points (C ABI 2.4.0 → **2.5.0**):
+  `crns_node_set_stamp_enforcement` / `_set_stamp_bars` /
+  `_set_destination_stamps` — receive gates, node default bars, and
+  boot-time destination-stamp minting for every registered destination,
+  driven from the host loop tick (1280 attempts/tick, 300 s deadline,
+  4 mint slots; unstamped-until-installed, fail-closed, never wedged).
+- `crns_host_create` applies the parsed `[stamps]` config through them —
+  **the python binding is byte-identical**; the posture rides the library.
+- Default behavior change for hosted nodes: a config with no `[stamps]`
+  section behaves like a stock rns 1.6.2 node (enforcement ON at
+  23.5/15.8/12.5, stamping ON at 25.0).
+- Gate: crns suite 305+1051+154 cases / 269k assertions green, ctest 5/5,
+  forbidden + egress-contract 0 — including new tests pinning the hosted
+  mint-from-tick, the enforcement gates, the slot cap, and a two-host
+  `[stamps]` UDP end-to-end.
+
+## The RNS 1.6.2 stamp era — what RETCON does
+
+Upstream flipped `STAMPS_ENFORCED` / `LR_STAMPS_ENFORCED` to default-ON at
+1.6.2 and made the config key on-only: every stock 1.6.2 node drops
+unstamped announces at its `DESTINATION_COST` bar (23.5 default). RETCON's
+posture, all config-driven:
+
+- **the generated `~/.reticulum/config`** now carries an explicit
+  `[stamps]` section (`templates/reticulum.config`): enforcement ON, the
+  23.5/15.8/12.5 bars, `stamp_destinations = true` minting at 25.0 — the
+  same values the crns host defaults to, written out so the fleet posture
+  is visible and per-interface bars can be tuned.
+- **the admin console's own announces are stamped**: the boot mint rides
+  the host loop (~13 s-class at 25.0 on a workstation, longer on a Pi);
+  announces before the mint installs fly unstamped — the upstream posture.
+- **meshchat on rns 1.6.2** sees the console (stamped announce) and the
+  console sees meshchat (rns 1.6.2 stamps its own destinations by default,
+  `STAMP_DESTINATIONS = True`).
+- **pre-1.6.2 peers** (and unstamped microretcon `t3s3_dev` devices) are
+  INVISIBLE to an enforcing RETCON node until they stamp or a
+  per-interface bar is lowered:
+  `[interfaces.<name>] destination_cost = 13.0`. `enforce_stamps = false`
+  warns and is ignored, exactly like upstream.
+- **LXMF peer_data** (the announce app_data `pack_display_name_app_data`
+  packs) grew a 4th element at LXMF 1.3.2 — the raw (un-quantized) stamp
+cost, a transitional mechanism: `[display_name, ceil(stamp_cost),
+  [SF_COMPRESSION], stamp_cost]`. RETCON packs the 1.3.2 shape (None for a
+  delivery destination); older clients read only [0..2], so the shape
+  stays back-compatible.
+
 ## Data-path details RETCON now owns
 
 - **LXMF announce app_data**: python LXMF rides the display name in the
   announce's app_data as msgpack peer_data
-  `[display_name, stamp_cost, [SF_COMPRESSION]]`
-  (`LXMRouter.get_announce_app_data`). crns's `announce()` takes raw
-  app_data bytes, so RETCON packs that array itself
-  (`utils/admin.py:pack_display_name_app_data`) using `msgpack`.
+  `[display_name, stamp_cost, [SF_COMPRESSION], stamp_cost_raw]`
+  (`LXMRouter.get_announce_app_data`, the 1.3.2 shape — see the stamp-era
+  section below). crns's `announce()` takes raw app_data bytes, so RETCON
+  packs that array itself (`utils/admin.py:pack_display_name_app_data`)
+  using `msgpack`, byte-exact with what lxmf 1.3.2 would pack (utf-8
+  BYTES display name, None stamp cost).
 - **meshchat config isolation**: `~/.meshchat-rns/config` holds a single
   TCP client to the crns host's loopback listener (port 4243), created by
   `install_retcon_locally.sh`; `meshchat_handler.py` launches meshchat with
@@ -90,11 +150,15 @@ changes:
 
 ## Build + vendoring (`install_retcon_locally.sh`)
 
-1. clone crns (repo/ref overridable with `CRNS_REPO` / `CRNS_REF`)
+1. stage crns from the local checkout (`./stage_crns.sh` — records
+   provenance in `crns/CRNS_STAGED_FROM`), or clone it
+   (repo/ref overridable with `CRNS_REPO` / `CRNS_REF`; the default ref is
+   `retcon/hosted-stamp-posture`, the branch the hosted stamp posture
+   lives on until it merges to crns main)
 2. `cmake -DCRNS_BUILD_SHARED=ON -DCRNS_WITH_BEARSSL=ON` → `libcrns.so`
 3. vendor `libcrns.so*` to `crns_lib/` and the pure-python
    `python/crns` package to `python_packages/crns`
-4. sanity-import: `import crns; crns.abi_version()` — expect 2.3.0
+4. sanity-import: `import crns; crns.abi_version()` — expect 2.5.0
    (W-series: store seam, browser profile; §102 auto-prove on
    register_destination — `prove_all` kwarg is gone, prove is the
    default with `set_proof_strategy` to override)
@@ -149,6 +213,13 @@ Two fixes were needed on the crns branch to get there, both now on
 - **cross-stack**: a crns host and python RNS 1.5.4 exchanging announces
   over one TCP interface (HDLC framing both sides) — the loopback bridge
   meshchat will use.
+- **the 1.6.2 stamp era (2026-12-26, live interop)**: the rebuilt crns
+  host (ABI 2.5.0, `[stamps]` 4.0 posture) and a real python RNS 1.6.2
+  node over UDP, both enforcing: rns 1.6.2 ACCEPTED the crns
+  boot-stamped announce (LXMF 1.3.2 peer_data shape intact byte-exact),
+  and the enforcing crns host ACCEPTED rns 1.6.2's background-stamped
+  announce. RETCON's own generator output (with the new `[stamps]`
+  section) boots the host cleanly.
 - full arm64 image build (`build_retcon.sh -- ARCH=arm64`): crns builds
   in-image (cmake from the suite packages), `import crns` works in the
   image's venv (binding + libcrns.so.2 staged in site-packages), and the

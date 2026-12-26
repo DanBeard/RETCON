@@ -72,9 +72,14 @@ pip install -r requirements.txt
 # Source resolution order:
 #   1. $CRNS_LOCAL_DIR   — an existing checkout (image builds stage one)
 #   2. $SCRIPTPATH/crns  — a checkout staged next to the repo
+#      (stage it with ./stage_crns.sh, which records provenance in
+#       crns/CRNS_STAGED_FROM)
 #   3. clone $CRNS_REPO at $CRNS_REF (dev hosts with ssh access)
+# The default ref is the branch carrying the hosted stamp posture (the
+# RNS 1.6.2 receive gates + boot destination-stamp minting for hosted
+# nodes) — RETCON's transport needs it until it merges to crns main.
 crns_repo=${CRNS_REPO:-ssh://git@192.168.0.2:2222/dbeard/crns.git}
-crns_ref=${CRNS_REF:-main}
+crns_ref=${CRNS_REF:-retcon/hosted-stamp-posture}
 mkdir -p apps
 if [ -n "${CRNS_LOCAL_DIR:-}" ] && [ -d "$CRNS_LOCAL_DIR" ]; then
   echo "using local crns checkout: $CRNS_LOCAL_DIR"

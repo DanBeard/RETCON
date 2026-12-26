@@ -313,8 +313,9 @@ static void pump_usb() {
   size_t n = usb_if->poll(crns::MutableByteView{poll_buf, sizeof poll_buf});
   if (n == 0) return;
   auto ig = node.ingest_wire(*usb_if, crns::ByteView{poll_buf, n},
-                             crns::MutableByteView{plain_buf, sizeof plain_buf},
-                             crns::MutableByteView{ann_wire, sizeof ann_wire});
+                             crns::MutableByteView{plain_buf, sizeof plain_buf});
+  // (crns 2.4+: the respond-buffer arg is gone — egress, forwards and
+  // proofs flow through the sink set below, which this device always had)
   if (ig.is_err()) return;
   const auto& out = ig.value();
   auto *sink_plain = plain_buf;
@@ -346,8 +347,7 @@ static void pump_lora() {
   size_t m = lora_if->poll(crns::MutableByteView{poll_buf, sizeof poll_buf});
   if (m == 0) return;
   auto ig = node.ingest_wire(*lora_if, crns::ByteView{poll_buf, m},
-                             crns::MutableByteView{plain_buf, sizeof plain_buf},
-                             crns::MutableByteView{ann_wire, sizeof ann_wire});
+                             crns::MutableByteView{plain_buf, sizeof plain_buf});
   (void)ig;  // v2: air announce/path learn; link reply mirrors the USB path
 }
 

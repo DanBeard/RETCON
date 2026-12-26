@@ -42,15 +42,27 @@ from crns import (
 
 from rns_config_gen import get_recton_config
 
-# LXMF announce app_data peer_data shape (LXMF/LXMRouter.py:get_announce_app_data):
-#   [display_name_or_None, stamp_cost_or_None, [SF_COMPRESSION]]
+# LXMF announce app_data peer_data shape (LXMRouter.get_announce_app_data):
+#   1.3.2: [display_name, ceil(stamp_cost) or None, [SF_COMPRESSION], stamp_cost]
+#          -- the 4th element is the raw (un-quantized) stamp cost, a
+#          transitional mechanism LXMF 1.3.2 appends for the 1.6.2 stamp era;
+#          older clients read only [0..2], so the shape stays back-compatible.
+#   stamp_cost is None for a delivery destination (it is the propagation
+#   cost a PN announces, not ours), which also matches what lxmf 1.3.2
+#   itself would pack for this destination.
 SF_COMPRESSION = 0x00
 
 
 def pack_display_name_app_data(display_name: str) -> bytes:
     """Pack the LXMF peer_data announce app_data so python clients see our
-    display name in announces (what meshchat/nomadnet parse)."""
-    return msgpack.packb([display_name, None, [SF_COMPRESSION]], use_bin_type=True)
+    display name in announces (what meshchat/nomadnet parse). Byte-exact
+    with LXMF 1.3.2's LXMRouter.get_announce_app_data for a delivery
+    destination: display_name rides as utf-8 BYTES (the reference
+    .encode()s before packing), and the trailing raw stamp_cost is None."""
+    return msgpack.packb(
+        [display_name.encode("utf-8"), None, [SF_COMPRESSION], None],
+        use_bin_type=True,
+    )
 
 
 class RetconAdmin:

@@ -88,6 +88,15 @@ twin of crnsd's boot application, host-glue only:
   4 mint slots; unstamped-until-installed, fail-closed, never wedged).
 - `crns_host_create` applies the parsed `[stamps]` config through them —
   **the python binding is byte-identical**; the posture rides the library.
+- §165 (C ABI **2.7.0**, config surface only — no entry point changed):
+  **RNode over TCP**. `RNodeTCPServerInterface` (keys `listen_ip` /
+  `listen_port`, shared radio keys) lets crnsd ACCEPT KISS over TCP — each
+  connection is one radio; this is the door the micro-retcon T3-S3 LoRa
+  edge dials from the home WiFi (`microretcon/firmware/t3s3/README.md`, the
+  k3s rollout lives in nixnas). `RNodeInterface` + `target_host` /
+  `target_port` (default 7633, the rns networked-RNode convention) is the
+  rns-parity client mode. No IFAC layer exists for KISS over TCP: the
+  listener is a trusted-path port.
 - Default behavior change for hosted nodes: a config with no `[stamps]`
   section behaves like a stock rns 1.6.2 node (enforcement ON at
   23.5/15.8/12.5, stamping ON at 25.0).
@@ -169,7 +178,7 @@ cost, a transitional mechanism: `[display_name, ceil(stamp_cost),
 2. `cmake -DCRNS_BUILD_SHARED=ON -DCRNS_WITH_BEARSSL=ON` → `libcrns.so`
 3. vendor `libcrns.so*` to `crns_lib/` and the pure-python
    `python/crns` package to `python_packages/crns`
-4. sanity-import: `import crns; crns.abi_version()` — expect 2.6.0
+4. sanity-import: `import crns; crns.abi_version()` — expect 2.7.0
    (W-series: store seam, browser profile; §102 auto-prove on
    register_destination — `prove_all` kwarg is gone, prove is the
    default with `set_proof_strategy` to override)

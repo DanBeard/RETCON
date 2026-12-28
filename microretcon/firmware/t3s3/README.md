@@ -149,10 +149,14 @@ single SX1262 cannot hear its own transmit.
 - ESP-NOW interface (crns `pal/espnow` exists, M2 wiring pending)
 - USB gadget posture (NCM/RNDIS ethernet + captive portal)
 
-## The RNS 1.6.2 stamp era (crns 2.5.0, vendored 2026-12)
+## The RNS 1.6.2 stamp era (crns 2.5.0 → 2.7.0, vendored 2026-12)
 
-The vendored crns core is now the 2.5.0 line (the `retcon/hosted-stamp-posture`
-branch off crns v0.1.0, the RNS 1.6.2 / LXMF 1.3.2 parity release). The
+The vendored crns core is the `retcon/hosted-stamp-posture` branch line off
+crns v0.1.0 (the RNS 1.6.2 / LXMF 1.3.2 parity release), currently staged
+at **2.7.0** (`lib/CRNS_VENDORED_FROM` records the exact commit;
+`vendor.sh` refreshes it from the staged `crns/` copy). 2.6.0 added the
+§164 stamp-persistence seam, 2.7.0 the §165 RNode-over-TCP host surface
+the WiFi transport above relies on. The
 device firmware change it forced: `Node::ingest_wire` dropped its 4-arg
 transition overload — egress (forwards, proofs, path replies) flows through
 the sink this image already set (`sink_dispatch`), so both pump paths call

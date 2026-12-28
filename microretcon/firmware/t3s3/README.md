@@ -38,6 +38,26 @@ only (ESP32-S3); SSIDs/PSKs with spaces are not supported by the line
 protocol. Reconnects back off 1→30 s; air frames that arrive while the
 link is down are counted (`show` → `drops=`) and dropped — RNS retransmits.
 
+**Rollout recipe (the cluster side is live since 2026-12-28:** crnsd
+`rns1.6.2-crnsdf019598` with the `[[T3S3 RNode]]` door on the pod's :4345,
+Traefik entrypoint `rnode-kiss` → VIP `192.168.0.14:7633`; nixnas
+`k8s/reticulum-transport/`):
+
+1. Hub-side dress rehearsal (no board needed): `python3 tools/fake_t3s3.py`
+   → `PASS: 6 control frames answered over the VIP door` and the hub log
+   shows `RNodeTCPServer slot T3S3 RNode-0: device connected … provisioning`
+   (a reconnect reclaims the same slot). Done 2026-12-28 against the live hub.
+2. Flash the board: plug the T3-S3 over USB-CDC, `pio run -e t3s3_rnode -t
+   upload` (or esptool with `.pio/build/t3s3_rnode/firmware.factory.bin`).
+3. Console over USB-CDC (115200): `wifi <ssid> <psk>` (2.4 GHz),
+   `target 192.168.0.14 7633`, `reboot`, then `show` →
+   `link: wifi=<ip> tcp=connected radio=on` once the hub runs the radio init.
+4. Hub log: the slot line, then the hub forwards mesh packets to the radio
+   (CMD_DATA frames arrive at the board; `show` reports `drops=` while
+   disconnected). RF: another RNode on the mesh (sync 0x12, US915) should see
+   the board's frames — the "air interop untested" flag in `platformio.ini`
+   closes with that test.
+
 **Trust model:** KISS-over-TCP has no rns-parity IFAC layering, so the
 crnsd listener is a trusted-path port on the home LAN (same class as the
 existing NodePort doors). A device-side shared-secret gate is the planned

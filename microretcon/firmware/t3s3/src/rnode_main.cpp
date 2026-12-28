@@ -1,4 +1,5 @@
-// MicroRETCON device image v1 — LilyGo T3-S3 as a crns-framer RNode.
+// MicroRETCON device image v2 — LilyGo T3-S3 as a crns-framer RNode, with a
+// WiFi transport into the cluster's crnsd.
 //
 // Transport mode per MICRORETCON-DESIGN §5: the USB-CDC serial port speaks
 // the RNode KISS contract (byte-exact vs RNS RNodeInterface.py — the same
@@ -7,19 +8,48 @@
 // split/reassembly framer are the vendored crns pure-logic headers
 // (no-heap/no-STL C++20 — the same tested code that runs behind libcrns).
 //
+// v2 — KISS over WiFi (crns §165): the board joins the home WiFi (station)
+// and DIALS crnsd's RNode-over-TCP listener (k3s: Traefik entrypoint on the
+// kube-vip VIP -> IngressRouteTCP -> the reticulum-transport pod), then
+// carries the same KISS frames over that TCP connection. The device is the
+// TCP client on purpose: crnsd stays addressable at the VIP:port whichever
+// pod it lives in, and the board reconnects on its own when the link drops.
+// Nothing about the KISS/radio logic changed — only where the bytes go.
+//
+// Transports, chosen at boot from NVS:
+//   TCP    NVS holds wifi creds + a target host:port. KISS flows over the
+//          TCP client; USB-CDC is the provisioning console (line protocol
+//          below). Reconnects with 1..30 s backoff; air frames that arrive
+//          while disconnected are counted and dropped (RNS retransmits).
+//   CDC    unconfigured board (today's posture, unchanged): KISS over
+//          USB-CDC from the first byte. The console is reached with a
+//          "+++" line (modem-style escape); `kiss` returns to KISS mode.
+//
+// Console (USB-CDC, one line per command, CR or LF terminated):
+//   help                       this text
+//   wifi <ssid> <psk>          store WiFi credentials in NVS ("wifi" alone clears)
+//   target <host> <port>       store the crnsd listener ("target" alone clears)
+//   show                       current config (psk masked) + link status
+//   kiss                       CDC back to KISS mode (CDC transport only)
+//   reboot                     apply (ESP.restart)
+// SSIDs/PSKs with spaces are not supported by this line protocol.
+//
 // Pin authority (no invented pins): meshtastic
 // variants/esp32s3/tlora_t3s3_v1/variant.h AND LilyGO LilyGo-LoRa-Series
 // utilities.h — both agree:
 //   SPI SCK 5 / MISO 3 / MOSI 6 / CS 7, RST 8, DIO1 33, BUSY 34,
 //   DIO2 = RF switch, DIO3 = TCXO 1.8 V, LED 37 (active HIGH), BAT ADC 1.
 // Radio params from retcon_profiles/micro.config (US915):
-//   914.875 MHz, BW 125 kHz, SF 8, CR 5, 14 dBm.
+//   914.875 MHz, BW 125 kHz, SF 8, CR 5, 14 dBm — the boot defaults; crnsd's
+//   [interfaces] radio keys set them over KISS at bringup.
 // Sync word: 0x12 — the RAK R2 firmware's RNode private sync word choice
 // (microretcon/firmware/rak/src/main.cpp:87); air interop with stock RNodes
 // is untested this session and flagged below.
 #include <Arduino.h>
 #include <SPI.h>
 #include <RadioLib.h>
+#include <WiFi.h>
+#include <Preferences.h>
 
 // ---- vendored crns pure-logic (no heap, no STL) --------------------------
 #include "core/byte_view.hpp"
@@ -77,12 +107,37 @@ static EspRng esp_rng;
 static void led(bool on) { rgbLedWrite(BOARD_LED, 30, 20, 0); }  // amber heartbeat
 static void led_off() { rgbLedWrite(BOARD_LED, 0, 0, 0); }
 
-// ---- KISS frames back to the host ---------------------------------------
+// ---- host transport (v2): TCP client to crnsd, or USB-CDC -----------------
+
+static Preferences prefs;
+static bool tcp_mode = false;      // NVS has wifi + target => KISS over WiFi
+static WiFiClient host_client;
+static String target_host;         // crnsd listener (VIP or hostname)
+static uint16_t target_port = 0;
+static bool cdc_kiss = true;       // CDC carries KISS (false = console)
+static uint32_t reconnect_at = 0;
+static uint32_t reconnect_backoff_ms = 1000;
+static size_t tcp_drops = 0;       // air frames lost while disconnected
+static bool wifi_seen_up = false;
+
+// KISS frames back to the host: whichever transport is live.
 static uint8_t kiss_out[KISS_MTU + 8];
 static void kiss_send(uint8_t command, const uint8_t* payload, size_t len) {
   size_t n = crns::kiss::encode_frame(
       command, crns::ByteView{payload, len}, crns::MutableByteView{kiss_out, sizeof kiss_out});
-  if (n) Serial.write(kiss_out, n);
+  if (!n) return;
+  if (tcp_mode) {
+    if (host_client.connected()) {
+      size_t off = 0;  // whole frame per write; finish short writes when lwIP is tight
+      while (off < n && host_client.connected()) {
+        int w = host_client.write(kiss_out + off, n - off);
+        if (w <= 0) break;
+        off += (size_t)w;
+      }
+    }
+    return;
+  }
+  if (cdc_kiss) Serial.write(kiss_out, n);
 }
 
 // ---- radio config / state ------------------------------------------------
@@ -146,7 +201,11 @@ static void poll_air_rx() {
           header, crns::ByteView{rx_buf + 1, len - 1},
           crns::MutableByteView{air_buf, sizeof air_buf});
       if (got > 0) {
-        kiss_send(0x00, air_buf, got);  // CMD_DATA frame -> host
+        if (tcp_mode && !host_client.connected()) {
+          tcp_drops++;  // nobody listening: RNS retransmits, we just count
+        } else {
+          kiss_send(0x00, air_buf, got);  // CMD_DATA frame -> host
+        }
         led(false); led(true);          // flash on delivered packet
       }
     }
@@ -169,8 +228,8 @@ static void handle_host_frame(uint8_t command, const uint8_t* payload, size_t le
       if (len >= 1 && payload[0] == 0x73) { uint8_t resp = 0x46; kiss_send(0x08, &resp, 1); }
       break;
     case 0x50: {  // CMD_FW_VERSION -> (major, minor) payload
-      uint8_t ver[2] = {1, 52};
-      kiss_send(0x50, ver, 2);   // python gate: >= 1.52
+      uint8_t ver[2] = {2, 0};   // v2: WiFi transport; python gate >= 1.52
+      kiss_send(0x50, ver, 2);
       break;
     }
     case 0x48: {  // CMD_PLATFORM -> PLATFORM_ESP32 (0x80)
@@ -247,31 +306,209 @@ static void handle_host_frame(uint8_t command, const uint8_t* payload, size_t le
   }
 }
 
+// ---- KISS bytes from whichever host transport -> frames ------------------
+static void feed_kiss(uint8_t byte) {
+  size_t n = cmd_decoder.feed(byte, crns::MutableByteView{cmd_buf, sizeof cmd_buf}, &cmd_byte);
+  if (n > 0) handle_host_frame(cmd_byte, cmd_buf, n);
+}
+
+static void poll_tcp_host() {
+  if (!tcp_mode) return;
+  // reconnect with 1..30 s backoff once WiFi is up
+  if (WiFi.status() != WL_CONNECTED) {
+    if (wifi_seen_up) { Serial.println("[wifi] lost association"); wifi_seen_up = false; }
+    host_client.stop();
+    return;
+  }
+  if (!wifi_seen_up) {
+    wifi_seen_up = true;
+    Serial.printf("[wifi] associated, ip=%s\n", WiFi.localIP().toString().c_str());
+    reconnect_at = 0;  // try immediately
+  }
+  if (!host_client.connected()) {
+    host_client.stop();
+    uint32_t now = millis();
+    if (reconnect_at == 0 || (int32_t)(now - reconnect_at) >= 0) {
+      Serial.printf("[tcp] connecting to %s:%u ... ", target_host.c_str(), (unsigned)target_port);
+      host_client.setTimeout(5000);  // cap the blocking connect (default 30 s)
+      bool ok = host_client.connect(target_host.c_str(), target_port);
+      Serial.println(ok ? "connected" : "failed");
+      if (ok) {
+        reconnect_backoff_ms = 1000;
+        led(true);
+      } else {
+        host_client.stop();
+        reconnect_at = now + reconnect_backoff_ms;
+        reconnect_backoff_ms = reconnect_backoff_ms >= 15000 ? 30000 : reconnect_backoff_ms * 2;
+      }
+    }
+    return;
+  }
+  int avail = host_client.available();
+  while (avail-- > 0) {
+    int b = host_client.read();
+    if (b < 0) break;
+    feed_kiss((uint8_t)b);
+  }
+}
+
+// ---- USB-CDC console (provisioning) + CDC KISS ----------------------------
+
+static char console_line[128];
+static size_t console_len = 0;
+// "+++" escape (modem-style). A KISS host opens every frame with FEND
+// (0xC0), so a '+' run that follows >= 1 s of CDC silence and ends with a
+// line break can only be an operator — payload bytes never qualify.
+static uint8_t plus_run = 0;
+static bool plus_run_quiet = false;
+static uint32_t last_cdc_byte_ms = 0;
+
+static void console_help() {
+  Serial.println("commands: wifi <ssid> <psk> | target <host> <port> | show | kiss | reboot | help");
+  Serial.println("  'wifi' / 'target' with no args clears the value; 'reboot' applies.");
+}
+
+static void console_show() {
+  String ssid = prefs.getString("ssid", "");
+  Serial.printf("mode:    %s\n", tcp_mode ? "TCP (KISS over WiFi -> crnsd)" : "CDC (KISS over USB)");
+  Serial.printf("wifi:    %s %s\n", ssid.length() ? ssid.c_str() : "(unset)",
+                prefs.getString("psk", "").length() ? "psk=********" : "");
+  Serial.printf("target:  %s:%u\n", prefs.getString("host", "").length() ? prefs.getString("host", "").c_str() : "(unset)",
+                (unsigned)prefs.getUShort("port", 0));
+  Serial.printf("link:    wifi=%s tcp=%s drops=%u radio=%s\n",
+                WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "down",
+                host_client.connected() ? "connected" : "down", (unsigned)tcp_drops,
+                radio_on ? "on" : "off");
+}
+
+static void console_exec(const char* line) {
+  String s = line;
+  s.trim();
+  if (s.isEmpty()) return;
+  int sp = s.indexOf(' ');
+  String cmd = sp < 0 ? s : s.substring(0, sp);
+  String rest = sp < 0 ? "" : s.substring(sp + 1);
+  rest.trim();
+  if (cmd == "help") {
+    console_help();
+  } else if (cmd == "show") {
+    console_show();
+  } else if (cmd == "reboot") {
+    Serial.println("rebooting...");
+    delay(200);
+    ESP.restart();
+  } else if (cmd == "kiss") {
+    if (tcp_mode) {
+      Serial.println("TCP transport is active: CDC stays a console (clear the target + reboot for CDC KISS).");
+    } else {
+      Serial.println("CDC -> KISS mode. (+++ returns here.)");
+      cdc_kiss = true;
+    }
+  } else if (cmd == "wifi") {
+    int sp2 = rest.indexOf(' ');
+    if (rest.isEmpty()) {
+      prefs.remove("ssid"); prefs.remove("psk");
+      Serial.println("wifi credentials cleared.");
+    } else if (sp2 < 0) {
+      Serial.println("usage: wifi <ssid> <psk>");
+    } else {
+      prefs.putString("ssid", rest.substring(0, sp2));
+      prefs.putString("psk", rest.substring(sp2 + 1));
+      Serial.printf("wifi ssid '%s' stored (psk masked). 'reboot' applies.\n",
+                    rest.substring(0, sp2).c_str());
+    }
+  } else if (cmd == "target") {
+    int sp2 = rest.indexOf(' ');
+    String host = sp2 < 0 ? rest : rest.substring(0, sp2);
+    String port = sp2 < 0 ? "" : rest.substring(sp2 + 1);
+    if (rest.isEmpty()) {
+      prefs.remove("host"); prefs.remove("port");
+      Serial.println("target cleared: reboot returns to CDC KISS.");
+    } else if (sp2 < 0 || port.isEmpty() || host.length() > 63) {
+      Serial.println("usage: target <host> <port>   (host <= 63 chars)");
+    } else {
+      long p = port.toInt();
+      if (p < 1 || p > 65535) { Serial.println("port out of range"); return; }
+      prefs.putString("host", host);
+      prefs.putUShort("port", (uint16_t)p);
+      Serial.printf("target %s:%u stored. 'reboot' applies.\n", host.c_str(), (unsigned)p);
+      return;
+    }
+  } else {
+    Serial.printf("unknown command '%s' — 'help'\n", cmd.c_str());
+  }
+}
+
+static void poll_cdc() {
+  while (Serial.available() > 0) {
+    int b = Serial.read();
+    if (b < 0) break;
+    uint8_t c = (uint8_t)b;
+    uint32_t now = millis();
+    uint32_t gap = now - last_cdc_byte_ms;
+    last_cdc_byte_ms = now;
+    if (c == '+') {
+      if (plus_run == 0) plus_run_quiet = (gap >= 1000);
+      if (plus_run < 255) plus_run++;
+    } else {
+      bool escaped = (plus_run >= 3 && plus_run_quiet && (c == '\r' || c == '\n'));
+      plus_run = 0;
+      if (escaped && !tcp_mode && cdc_kiss) {
+        cdc_kiss = false;
+        console_len = 0;
+        Serial.println("\r\n[microretcon] console (KISS paused; 'kiss' resumes, 'help' lists commands)");
+        continue;
+      }
+    }
+    if (tcp_mode || !cdc_kiss) {  // console line
+      if (c == '\r' || c == '\n') {
+        if (console_len > 0) { console_line[console_len] = 0; console_exec(console_line); console_len = 0; }
+      } else if (console_len < sizeof console_line - 1) {
+        console_line[console_len++] = (char)c;
+      }
+      continue;
+    }
+    feed_kiss(c);
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   rgbLedWrite(BOARD_LED, 0, 0, 40);  // blue = booting
   delay(300);
 
+  SPI.begin(RADIO_SCLK_PIN, RADIO_MISO_PIN, RADIO_MOSI_PIN);
+  int st = begin_radio();
+  radio.standby();  // stay down until the host commands RADIO_STATE_ON
+  pinMode(RADIO_DIO1_PIN, INPUT);
+  attachInterrupt(digitalPinToInterrupt(RADIO_DIO1_PIN), on_dio1, RISING);
+
+  prefs.begin("microretcon", false);
+  target_host = prefs.getString("host", "");
+  target_port = prefs.getUShort("port", 0);
+  String ssid = prefs.getString("ssid", "");
+  String psk = prefs.getString("psk", "");
+  tcp_mode = (ssid.length() > 0 && target_host.length() > 0 && target_port > 0);
+
   Serial.println("\n=== microRETCON T3-S3 rnode fw (crns framer + RadioLib SX1262) ===");
   Serial.printf("chip=%s flash=%u MB psram=%s build=%s %s\n", ESP.getChipModel(),
                 ESP.getFlashChipSize() / 1024 / 1024, psramFound() ? "yes" : "no",
                 __DATE__, __TIME__);
-
-  SPI.begin(RADIO_SCLK_PIN, RADIO_MISO_PIN, RADIO_MOSI_PIN);
-  int st = begin_radio();
-  Serial.printf("sx1262 begin: %s (%d)\n", st == RADIOLIB_ERR_NONE ? "OK" : "FAIL", st);
-  radio.standby();  // stay down until the host commands RADIO_STATE_ON
-  pinMode(RADIO_DIO1_PIN, INPUT);
-  attachInterrupt(digitalPinToInterrupt(RADIO_DIO1_PIN), on_dio1, RISING);
-  Serial.println("=== RNode KISS responder live on USB CDC ===");
+  if (tcp_mode) {
+    cdc_kiss = false;  // CDC is the console while KISS rides TCP
+    WiFi.mode(WIFI_STA);
+    WiFi.setHostname("t3s3-rnode");
+    WiFi.begin(ssid.c_str(), psk.c_str());
+    Serial.printf("mode: TCP — joining '%s', KISS -> %s:%u (CDC = console, 'help')\n",
+                  ssid.c_str(), target_host.c_str(), (unsigned)target_port);
+  } else {
+    Serial.println("=== RNode KISS responder live on USB CDC ('+++' for the console) ===");
+  }
 }
 
 void loop() {
-  // host KISS bytes -> frames -> control handle
-  while (Serial.available() > 0) {
-    size_t n = cmd_decoder.feed(Serial.read(), crns::MutableByteView{cmd_buf, sizeof cmd_buf}, &cmd_byte);
-    if (n > 0) handle_host_frame(cmd_byte, cmd_buf, n);
-  }
+  poll_cdc();
+  poll_tcp_host();
   poll_air_rx();
   delay(1);
 }

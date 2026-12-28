@@ -6,7 +6,42 @@ built from one PlatformIO project:
 | env | posture | state |
 |---|---|---|
 | `t3s3_dev` | **the microRETCON image** — a real crns node runs *in* the ESP32 (vendored crns core + bearssl PAL, no-heap/no-STL); USB-CDC is an RNS interface (simplified HDLC, byte-exact vs python `SerialInterface.py`); SX1262 is the second interface via the crns RNode air framer over RadioLib | hardware-verified 2026-11-04 (link RTT ~0.11 s + echo round-trip with python RNS 1.5.7 on the pi5) |
-| `t3s3_rnode` | RNode-compatible transport node — the board is a KISS-protocol RNode and the RNS stack lives on the USB host | hardware-verified 2026-11-02 ("configured and powered up", announce TX txb=167, state=1) |
+| `t3s3_rnode` | RNode-compatible transport node — the board is a KISS-protocol RNode and the RNS stack lives on the host: **USB-CDC** (original posture) **or WiFi → crnsd** (v2: the board joins the 2.4 GHz home WiFi and dials crnsd's RNode-over-TCP listener, crns §165, carrying the same KISS frames) | hardware-verified 2026-11-02 ("configured and powered up", announce TX txb=167, state=1); WiFi transport built green 2026-12-28, bench validation pending the crns §165 listener in the cluster |
+
+## WiFi transport into crnsd (v2 — crns §165)
+
+The cluster's mesh presence is crnsd (`deployment/reticulum-transport`,
+nixnas). The T3-S3 becomes its LoRa edge: the board is a **TCP client** that
+dials crnsd's KISS-over-TCP listener (Traefik entrypoint on the kube-vip VIP
+→ IngressRouteTCP → the pod, so the address never depends on which node
+the pod lands in) and carries KISS frames over that socket. The RNS stack,
+identity, announces and stamps all live in crnsd; the radio carries no
+mesh identity at all. Nothing in the KISS/radio logic changed — only where
+the bytes go.
+
+```
+      USB-CDC (console: wifi / target / show / reboot)
+                        │
+  T3-S3 ── WiFi station ── TCP ──► VIP:port ──► Traefik ──► crnsd pod
+     (SX1262 LoRa)                                   [[rnode listener]]  (mesh identity, stamps)
+         │
+     LoRa mesh (sync 0x12, US915)
+```
+
+**Provisioning** (USB-CDC console, one line per command; `help` lists them):
+`wifi <ssid> <psk>` + `target <host> <port>` (the VIP and its entrypoint
+port), then `reboot`. Both are stored in NVS; either command with no
+args clears its value. A board with both set boots into TCP mode (CDC =
+console); a board without them boots into the original CDC-KISS posture,
+where a `+++` line (after a second of silence) opens the console. 2.4 GHz
+only (ESP32-S3); SSIDs/PSKs with spaces are not supported by the line
+protocol. Reconnects back off 1→30 s; air frames that arrive while the
+link is down are counted (`show` → `drops=`) and dropped — RNS retransmits.
+
+**Trust model:** KISS-over-TCP has no rns-parity IFAC layering, so the
+crnsd listener is a trusted-path port on the home LAN (same class as the
+existing NodePort doors). A device-side shared-secret gate is the planned
+follow-up.
 
 ## Board facts (verified, no invented pins)
 

@@ -97,6 +97,12 @@ twin of crnsd's boot application, host-glue only:
   `target_port` (default 7633, the rns networked-RNode convention) is the
   rns-parity client mode. No IFAC layer exists for KISS over TCP: the
   listener is a trusted-path port.
+- §166 `[stamps] unstamped_trusted_identities` (ABI **2.8.0**): identity-scoped
+  acceptance of UNSTAMPED announces for closed fleets (the announce-layer
+  twin of X1; absence-only, `stamp_trusted=` in the stats line) — the
+  nixnas hub carries the fleet's one pre-stamp device in it. §167
+  (**2.9.0**): the stamp-reject observer (`crns_node_set_stamp_reject_observer`),
+  so `stamp_rejected` is attributable by identity and reason.
 - Default behavior change for hosted nodes: a config with no `[stamps]`
   section behaves like a stock rns 1.6.2 node (enforcement ON at
   23.5/15.8/12.5, stamping ON at 25.0).
@@ -178,7 +184,7 @@ cost, a transitional mechanism: `[display_name, ceil(stamp_cost),
 2. `cmake -DCRNS_BUILD_SHARED=ON -DCRNS_WITH_BEARSSL=ON` → `libcrns.so`
 3. vendor `libcrns.so*` to `crns_lib/` and the pure-python
    `python/crns` package to `python_packages/crns`
-4. sanity-import: `import crns; crns.abi_version()` — expect 2.7.0
+4. sanity-import: `import crns; crns.abi_version()` — expect 2.9.0
    (W-series: store seam, browser profile; §102 auto-prove on
    register_destination — `prove_all` kwarg is gone, prove is the
    default with `set_proof_strategy` to override)
